@@ -69,6 +69,25 @@ PDFs are rendered to one image per page, matching NuMind's documented approach:
 .venv/bin/python nuextract.py markdown document.pdf
 ```
 
+Output streams as it is generated. Timing, token throughput, processed image
+dimensions, and memory diagnostics are written to stderr. Use `--no-stream` to
+wait for the complete result or `--no-stats` to suppress diagnostics:
+
+```bash
+.venv/bin/python nuextract.py --no-stream --no-stats markdown document.png
+```
+
+The diagnostics also report whether these optional MPS settings are active:
+
+```bash
+PYTORCH_MPS_FAST_MATH=1 .venv/bin/python nuextract.py markdown document.png
+PYTORCH_ENABLE_MPS_FALLBACK=0 .venv/bin/python nuextract.py markdown document.png
+```
+
+`PYTORCH_MPS_PREFER_METAL=1` is enabled by default because it reduced image
+prefill latency in local benchmarks without changing the generated output.
+Override it with `PYTORCH_MPS_PREFER_METAL=0` to use the MPS Graph matmul path.
+
 ## Generate a template
 
 ```bash

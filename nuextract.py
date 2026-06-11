@@ -7,11 +7,14 @@ import argparse
 import io
 import json
 import os
+import resource
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+os.environ.setdefault("PYTORCH_MPS_PREFER_METAL", "1")
 os.environ.setdefault(
     "HF_HOME",
     str(Path(__file__).resolve().parent / ".cache" / "huggingface"),
@@ -20,7 +23,7 @@ os.environ.setdefault(
 import fitz
 import torch
 from PIL import Image
-from transformers import AutoModelForImageTextToText, AutoProcessor
+from transformers import AutoModelForImageTextToText, AutoProcessor, TextStreamer
 
 MODEL_ID = "numind/NuExtract3"
 
@@ -56,6 +59,16 @@ def parse_args() -> argparse.Namespace:
         "--show-reasoning",
         action="store_true",
         help="Print the reasoning trace when thinking mode is enabled.",
+    )
+    parser.add_argument(
+        "--no-stream",
+        action="store_true",
+        help="Wait for generation to finish before printing output.",
+    )
+    parser.add_argument(
+        "--no-stats",
+        action="store_true",
+        help="Do not print performance and memory diagnostics to stderr.",
     )
     parser.add_argument(
         "--pdf-dpi",
@@ -240,13 +253,92 @@ def input_content(args: argparse.Namespace) -> list[dict[str, Any]]:
     )
 
 
+def synchronize(device: torch.device | str) -> None:
+    if str(device).startswith("mps"):
+        torch.mps.synchronize()
+    elif str(device).startswith("cuda"):
+        torch.cuda.synchronize()
+
+
+def bytes_to_gib(value: int) -> str:
+    return f"{value / (1024**3):.2f} GiB"
+
+
+def process_rss_bytes() -> int:
+    # ru_maxrss is bytes on macOS and KiB on Linux.
+    value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return int(value if sys.platform == "darwin" else value * 1024)
+
+
+def input_summary(content: list[dict[str, Any]]) -> str:
+    images = [
+        item["image"]
+        for item in content
+        if item.get("type") == "image" and isinstance(item.get("image"), Image.Image)
+    ]
+    text_chars = sum(
+        len(str(item.get("text", "")))
+        for item in content
+        if item.get("type") == "text"
+    )
+    image_sizes = ", ".join(f"{image.width}x{image.height}" for image in images)
+    details = [f"images={len(images)}", f"text_chars={text_chars}"]
+    if image_sizes:
+        details.append(f"image_sizes={image_sizes}")
+    return " ".join(details)
+
+
+def mps_memory_summary() -> str | None:
+    if not torch.backends.mps.is_available():
+        return None
+    return " ".join(
+        [
+            f"tensor={bytes_to_gib(torch.mps.current_allocated_memory())}",
+            f"driver={bytes_to_gib(torch.mps.driver_allocated_memory())}",
+            f"recommended={bytes_to_gib(torch.mps.recommended_max_memory())}",
+        ]
+    )
+
+
+class TimedTextStreamer(TextStreamer):
+    def __init__(
+        self,
+        tokenizer: Any,
+        *,
+        device: torch.device | str,
+        enabled: bool,
+    ) -> None:
+        super().__init__(
+            tokenizer,
+            skip_prompt=True,
+            skip_special_tokens=True,
+            clean_up_tokenization_spaces=False,
+        )
+        self.device = device
+        self.enabled = enabled
+        self.first_token_at: float | None = None
+
+    def put(self, value: torch.Tensor) -> None:
+        is_prompt = self.skip_prompt and self.next_tokens_are_prompt
+        if not is_prompt and self.first_token_at is None:
+            synchronize(self.device)
+            self.first_token_at = time.perf_counter()
+        super().put(value)
+
+    def on_finalized_text(self, text: str, stream_end: bool = False) -> None:
+        if self.enabled:
+            print(text, end="\n" if stream_end else "", flush=True)
+
+
 def run_model(
     processor: Any,
     model: Any,
     messages: list[dict[str, Any]],
     max_new_tokens: int,
+    stream: bool,
     **chat_template_kwargs: Any,
-) -> str:
+) -> tuple[str, dict[str, float | int]]:
+    tokenize_started = time.perf_counter()
     inputs = processor.apply_chat_template(
         messages,
         add_generation_prompt=True,
@@ -255,20 +347,110 @@ def run_model(
         return_tensors="pt",
         **chat_template_kwargs,
     ).to(model.device)
+    synchronize(model.device)
+    tokenize_seconds = time.perf_counter() - tokenize_started
+    prompt_tokens = inputs.input_ids.shape[1]
 
+    generation_started = time.perf_counter()
+    streamer = TimedTextStreamer(
+        processor.tokenizer,
+        device=model.device,
+        enabled=stream,
+    )
     with torch.inference_mode():
         generated_ids = model.generate(
             **inputs,
             max_new_tokens=max_new_tokens,
             do_sample=False,
+            streamer=streamer,
         )
+    synchronize(model.device)
+    generation_finished = time.perf_counter()
 
     generated_ids = generated_ids[:, inputs.input_ids.shape[1] :]
-    return processor.batch_decode(
+    result = processor.batch_decode(
         generated_ids,
         skip_special_tokens=True,
         clean_up_tokenization_spaces=False,
     )[0].strip()
+    generated_tokens = generated_ids.shape[1]
+    generation_seconds = generation_finished - generation_started
+    first_token_seconds = (
+        streamer.first_token_at - generation_started
+        if streamer.first_token_at is not None
+        else generation_seconds
+    )
+    decode_seconds = max(
+        generation_finished - (streamer.first_token_at or generation_started),
+        0.0,
+    )
+    decode_token_count = max(generated_tokens - 1, 0)
+    metrics: dict[str, float | int] = {
+        "prompt_tokens": prompt_tokens,
+        "generated_tokens": generated_tokens,
+        "tokenize_seconds": tokenize_seconds,
+        "generation_seconds": generation_seconds,
+        "first_token_seconds": first_token_seconds,
+        "decode_seconds": decode_seconds,
+        "generation_tokens_per_second": (
+            generated_tokens / generation_seconds if generation_seconds else 0.0
+        ),
+        "decode_tokens_per_second": (
+            decode_token_count / decode_seconds if decode_seconds else 0.0
+        ),
+    }
+    return result, metrics
+
+
+def print_stats(
+    *,
+    device: str,
+    dtype: torch.dtype,
+    content: list[dict[str, Any]],
+    load_seconds: float,
+    prepare_seconds: float,
+    total_seconds: float,
+    metrics: dict[str, float | int],
+) -> None:
+    env = {
+        "fallback": os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK", "0"),
+        "fast_math": os.environ.get("PYTORCH_MPS_FAST_MATH", "0"),
+        "prefer_metal": os.environ.get("PYTORCH_MPS_PREFER_METAL", "0"),
+    }
+    print(
+        "[stats] runtime "
+        f"device={device} dtype={str(dtype).removeprefix('torch.')} "
+        f"fallback={env['fallback']} fast_math={env['fast_math']} "
+        f"prefer_metal={env['prefer_metal']}",
+        file=sys.stderr,
+    )
+    print(f"[stats] input {input_summary(content)}", file=sys.stderr)
+    print(
+        "[stats] tokens "
+        f"prompt={metrics['prompt_tokens']} generated={metrics['generated_tokens']}",
+        file=sys.stderr,
+    )
+    print(
+        "[stats] timing "
+        f"prepare={prepare_seconds:.3f}s load={load_seconds:.3f}s "
+        f"tokenize={metrics['tokenize_seconds']:.3f}s "
+        f"first_token={metrics['first_token_seconds']:.3f}s "
+        f"generation={metrics['generation_seconds']:.3f}s "
+        f"total={total_seconds:.3f}s",
+        file=sys.stderr,
+    )
+    print(
+        "[stats] throughput "
+        f"overall={metrics['generation_tokens_per_second']:.2f} tok/s "
+        f"decode={metrics['decode_tokens_per_second']:.2f} tok/s",
+        file=sys.stderr,
+    )
+    memory = mps_memory_summary()
+    if memory:
+        print(
+            f"[stats] memory {memory} process_peak={bytes_to_gib(process_rss_bytes())}",
+            file=sys.stderr,
+        )
 
 
 def strip_reasoning(result: str) -> str:
@@ -278,6 +460,7 @@ def strip_reasoning(result: str) -> str:
 
 
 def main() -> int:
+    total_started = time.perf_counter()
     args = parse_args()
     device = choose_device(args.device)
 
@@ -286,6 +469,7 @@ def main() -> int:
     if device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available.")
 
+    prepare_started = time.perf_counter()
     if args.command == "markdown":
         content = load_file_content(
             args.file,
@@ -315,16 +499,39 @@ def main() -> int:
         if args.instructions:
             chat_kwargs["instructions"] = args.instructions
 
+    prepare_seconds = time.perf_counter() - prepare_started
+    load_started = time.perf_counter()
     processor, model = load_model(args.model, device, args.refresh_model)
+    synchronize(model.device)
+    load_seconds = time.perf_counter() - load_started
     messages = [{"role": "user", "content": content}]
-    result = run_model(
+    stream = not args.no_stream and (not args.thinking or args.show_reasoning)
+    if not args.no_stream and not stream:
+        print(
+            "Streaming is disabled to avoid displaying hidden reasoning. "
+            "Use --show-reasoning to stream it.",
+            file=sys.stderr,
+        )
+    result, metrics = run_model(
         processor,
         model,
         messages,
         args.max_new_tokens,
+        stream,
         **chat_kwargs,
     )
-    print(result if args.show_reasoning else strip_reasoning(result))
+    if not stream:
+        print(result if args.show_reasoning else strip_reasoning(result))
+    if not args.no_stats:
+        print_stats(
+            device=device,
+            dtype=choose_dtype(device),
+            content=content,
+            load_seconds=load_seconds,
+            prepare_seconds=prepare_seconds,
+            total_seconds=time.perf_counter() - total_started,
+            metrics=metrics,
+        )
     return 0
 
 
