@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run numind/NuExtract3 locally with the official Transformers interface."""
+"""Run numind/NuExtract3 locally with Transformers or MLX-VLM."""
 
 from __future__ import annotations
 
@@ -26,13 +26,36 @@ from PIL import Image
 from transformers import AutoModelForImageTextToText, AutoProcessor, TextStreamer
 
 MODEL_ID = "numind/NuExtract3"
+MLX_MODEL_IDS = {
+    4: "numind/NuExtract3-mlx-4bits",
+    8: "numind/NuExtract3-mlx-8bits",
+}
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run NuExtract3 locally using its original Transformers model."
+        description="Run NuExtract3 locally using Transformers or MLX-VLM."
     )
-    parser.add_argument("--model", default=MODEL_ID)
+    parser.add_argument(
+        "--backend",
+        choices=("transformers", "mlx"),
+        default="transformers",
+        help="Inference backend. Transformers remains the default.",
+    )
+    parser.add_argument(
+        "--model",
+        help=(
+            f"Model path or Hugging Face ID. Defaults to {MODEL_ID} for Transformers "
+            "and the matching official NuExtract3 MLX checkpoint for MLX."
+        ),
+    )
+    parser.add_argument(
+        "--mlx-bits",
+        type=int,
+        choices=tuple(MLX_MODEL_IDS),
+        default=4,
+        help="Official MLX checkpoint quantization. Defaults to 4-bit.",
+    )
     parser.add_argument(
         "--refresh-model",
         action="store_true",
@@ -143,16 +166,34 @@ def choose_dtype(device: str) -> torch.dtype:
 
 
 def cached_model_available(model_id: str) -> bool:
-    if Path(model_id).exists():
-        return True
+    return cached_model_snapshot(model_id) is not None
+
+
+def cached_model_snapshot(model_id: str) -> Path | None:
+    model_path = Path(model_id)
+    if model_path.exists():
+        return model_path
 
     cache_name = f"models--{model_id.replace('/', '--')}"
-    snapshots = Path(os.environ["HF_HOME"]) / "hub" / cache_name / "snapshots"
-    return any(
-        (snapshot / "config.json").is_file()
-        and (snapshot / "model.safetensors").is_file()
-        for snapshot in snapshots.glob("*")
+    cache_root = Path(os.environ["HF_HOME"]) / "hub" / cache_name
+    snapshots = cache_root / "snapshots"
+    candidates: list[Path] = []
+    main_ref = cache_root / "refs" / "main"
+    if main_ref.is_file():
+        candidates.append(snapshots / main_ref.read_text(encoding="utf-8").strip())
+    candidates.extend(
+        sorted(
+            snapshots.glob("*"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
     )
+    for snapshot in candidates:
+        if (snapshot / "config.json").is_file() and any(
+            snapshot.glob("*.safetensors")
+        ):
+            return snapshot
+    return None
 
 
 def load_model(
@@ -181,6 +222,32 @@ def load_model(
         low_cpu_mem_usage=True,
         trust_remote_code=True,
     ).eval()
+    return processor, model
+
+
+def load_mlx_model(
+    model_id: str,
+    refresh_model: bool,
+) -> tuple[Any, Any]:
+    try:
+        import mlx.core as mx
+        from mlx_vlm import load as mlx_load
+    except (ImportError, RuntimeError) as error:
+        raise RuntimeError(
+            "The MLX backend requires Apple Silicon with Metal and the mlx-vlm "
+            "dependency. Run `uv sync` on the Mac, outside a virtualized session."
+        ) from error
+
+    snapshot = cached_model_snapshot(model_id)
+    source = model_id
+    if snapshot is not None and not refresh_model:
+        source = str(snapshot)
+        print("Using cached model files without contacting Hugging Face.", file=sys.stderr)
+
+    print(f"Loading {model_id} with MLX...", file=sys.stderr)
+    load_kwargs = {"force_download": True} if refresh_model else {}
+    model, processor = mlx_load(source, **load_kwargs)
+    mx.synchronize()
     return processor, model
 
 
@@ -402,6 +469,100 @@ def run_model(
     return result, metrics
 
 
+def run_mlx_model(
+    processor: Any,
+    model: Any,
+    messages: list[dict[str, Any]],
+    content: list[dict[str, Any]],
+    max_new_tokens: int,
+    stream: bool,
+    **chat_template_kwargs: Any,
+) -> tuple[str, dict[str, float | int]]:
+    import mlx.core as mx
+    from mlx_vlm import apply_chat_template, stream_generate
+
+    images = [
+        item["image"]
+        for item in content
+        if item.get("type") == "image" and isinstance(item.get("image"), Image.Image)
+    ]
+    prompt_started = time.perf_counter()
+    prompt = apply_chat_template(
+        processor,
+        model.config,
+        messages,
+        num_images=len(images),
+        **chat_template_kwargs,
+    )
+    prompt_seconds = time.perf_counter() - prompt_started
+
+    generation_started = time.perf_counter()
+    first_token_at: float | None = None
+    pieces: list[str] = []
+    last_response: Any = None
+    for response in stream_generate(
+        model,
+        processor,
+        prompt,
+        image=images or None,
+        max_tokens=max_new_tokens,
+        temperature=0.0,
+        skip_special_tokens=True,
+    ):
+        if first_token_at is None and response.generation_tokens:
+            mx.synchronize()
+            first_token_at = time.perf_counter()
+        pieces.append(response.text)
+        if stream and response.text:
+            print(response.text, end="", flush=True)
+        last_response = response
+    mx.synchronize()
+    generation_finished = time.perf_counter()
+    if stream:
+        print()
+
+    result = "".join(pieces).strip()
+    generation_seconds = generation_finished - generation_started
+    generated_tokens = (
+        int(last_response.generation_tokens) if last_response is not None else 0
+    )
+    prompt_tokens = int(last_response.prompt_tokens) if last_response is not None else 0
+    first_token_seconds = (
+        first_token_at - generation_started
+        if first_token_at is not None
+        else generation_seconds
+    )
+    decode_seconds = max(
+        generation_finished - (first_token_at or generation_started),
+        0.0,
+    )
+    decode_token_count = max(generated_tokens - 1, 0)
+    metrics: dict[str, float | int] = {
+        "prompt_tokens": prompt_tokens,
+        "generated_tokens": generated_tokens,
+        "tokenize_seconds": prompt_seconds,
+        "generation_seconds": generation_seconds,
+        "first_token_seconds": first_token_seconds,
+        "decode_seconds": decode_seconds,
+        "generation_tokens_per_second": (
+            generated_tokens / generation_seconds if generation_seconds else 0.0
+        ),
+        "decode_tokens_per_second": (
+            decode_token_count / decode_seconds if decode_seconds else 0.0
+        ),
+        "prompt_tokens_per_second": (
+            float(last_response.prompt_tps) if last_response is not None else 0.0
+        ),
+        "backend_generation_tokens_per_second": (
+            float(last_response.generation_tps) if last_response is not None else 0.0
+        ),
+        "peak_memory_gb": (
+            float(last_response.peak_memory) if last_response is not None else 0.0
+        ),
+    }
+    return result, metrics
+
+
 def print_stats(
     *,
     device: str,
@@ -453,20 +614,98 @@ def print_stats(
         )
 
 
+def print_mlx_stats(
+    *,
+    model_id: str,
+    quantization: str,
+    content: list[dict[str, Any]],
+    load_seconds: float,
+    prepare_seconds: float,
+    total_seconds: float,
+    metrics: dict[str, float | int],
+) -> None:
+    print(
+        f"[stats] runtime backend=mlx device=metal model={model_id} "
+        f"quantization={quantization}",
+        file=sys.stderr,
+    )
+    print(f"[stats] input {input_summary(content)}", file=sys.stderr)
+    print(
+        "[stats] tokens "
+        f"prompt={metrics['prompt_tokens']} generated={metrics['generated_tokens']}",
+        file=sys.stderr,
+    )
+    print(
+        "[stats] timing "
+        f"prepare={prepare_seconds:.3f}s load={load_seconds:.3f}s "
+        f"prompt_format={metrics['tokenize_seconds']:.3f}s "
+        f"first_token={metrics['first_token_seconds']:.3f}s "
+        f"generation={metrics['generation_seconds']:.3f}s "
+        f"total={total_seconds:.3f}s",
+        file=sys.stderr,
+    )
+    print(
+        "[stats] throughput "
+        f"overall={metrics['generation_tokens_per_second']:.2f} tok/s "
+        f"decode={metrics['decode_tokens_per_second']:.2f} tok/s "
+        f"mlx_prefill={metrics['prompt_tokens_per_second']:.2f} tok/s "
+        f"mlx_decode={metrics['backend_generation_tokens_per_second']:.2f} tok/s",
+        file=sys.stderr,
+    )
+    print(
+        "[stats] memory "
+        f"mlx_peak={metrics['peak_memory_gb']:.2f} GB "
+        f"process_peak={bytes_to_gib(process_rss_bytes())}",
+        file=sys.stderr,
+    )
+
+
 def strip_reasoning(result: str) -> str:
     if "</think>" in result:
         return result.split("</think>", 1)[1].strip()
     return result
 
 
+def mlx_quantization_summary(model: Any) -> str:
+    config = getattr(model, "config", None)
+    quantization = getattr(config, "quantization", None)
+    if not isinstance(quantization, dict):
+        return "none"
+
+    bits = quantization.get("bits")
+    mode = quantization.get("mode")
+    group_size = quantization.get("group_size")
+    details = []
+    if bits is not None:
+        details.append(f"{bits}bit")
+    if mode:
+        details.append(str(mode))
+    if group_size is not None:
+        details.append(f"group{group_size}")
+    return ",".join(details) or "configured"
+
+
 def main() -> int:
     total_started = time.perf_counter()
     args = parse_args()
-    device = choose_device(args.device)
+    model_id = args.model or (
+        MLX_MODEL_IDS[args.mlx_bits] if args.backend == "mlx" else MODEL_ID
+    )
+    device = "mps" if args.backend == "mlx" else choose_device(args.device)
 
-    if device == "mps" and not torch.backends.mps.is_available():
+    if args.backend == "mlx" and args.device not in ("auto", "mps"):
+        raise ValueError("The MLX backend only supports Apple Metal; use --device auto.")
+    if (
+        args.backend == "transformers"
+        and device == "mps"
+        and not torch.backends.mps.is_available()
+    ):
         raise RuntimeError("Apple MPS is not available in this PyTorch installation.")
-    if device == "cuda" and not torch.cuda.is_available():
+    if (
+        args.backend == "transformers"
+        and device == "cuda"
+        and not torch.cuda.is_available()
+    ):
         raise RuntimeError("CUDA is not available.")
 
     prepare_started = time.perf_counter()
@@ -501,8 +740,11 @@ def main() -> int:
 
     prepare_seconds = time.perf_counter() - prepare_started
     load_started = time.perf_counter()
-    processor, model = load_model(args.model, device, args.refresh_model)
-    synchronize(model.device)
+    if args.backend == "mlx":
+        processor, model = load_mlx_model(model_id, args.refresh_model)
+    else:
+        processor, model = load_model(model_id, device, args.refresh_model)
+        synchronize(model.device)
     load_seconds = time.perf_counter() - load_started
     messages = [{"role": "user", "content": content}]
     stream = not args.no_stream and (not args.thinking or args.show_reasoning)
@@ -512,26 +754,48 @@ def main() -> int:
             "Use --show-reasoning to stream it.",
             file=sys.stderr,
         )
-    result, metrics = run_model(
-        processor,
-        model,
-        messages,
-        args.max_new_tokens,
-        stream,
-        **chat_kwargs,
-    )
+    if args.backend == "mlx":
+        result, metrics = run_mlx_model(
+            processor,
+            model,
+            messages,
+            content,
+            args.max_new_tokens,
+            stream,
+            **chat_kwargs,
+        )
+    else:
+        result, metrics = run_model(
+            processor,
+            model,
+            messages,
+            args.max_new_tokens,
+            stream,
+            **chat_kwargs,
+        )
     if not stream:
         print(result if args.show_reasoning else strip_reasoning(result))
     if not args.no_stats:
-        print_stats(
-            device=device,
-            dtype=choose_dtype(device),
-            content=content,
-            load_seconds=load_seconds,
-            prepare_seconds=prepare_seconds,
-            total_seconds=time.perf_counter() - total_started,
-            metrics=metrics,
-        )
+        if args.backend == "mlx":
+            print_mlx_stats(
+                model_id=model_id,
+                quantization=mlx_quantization_summary(model),
+                content=content,
+                load_seconds=load_seconds,
+                prepare_seconds=prepare_seconds,
+                total_seconds=time.perf_counter() - total_started,
+                metrics=metrics,
+            )
+        else:
+            print_stats(
+                device=device,
+                dtype=choose_dtype(device),
+                content=content,
+                load_seconds=load_seconds,
+                prepare_seconds=prepare_seconds,
+                total_seconds=time.perf_counter() - total_started,
+                metrics=metrics,
+            )
     return 0
 
 

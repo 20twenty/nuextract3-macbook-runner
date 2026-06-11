@@ -2,12 +2,18 @@
 
 This project runs [`numind/NuExtract3`](https://huggingface.co/numind/NuExtract3)
 through the direct `transformers` path documented by NuMind. It uses the original
-BF16 safetensor model and NuExtract chat template, not a GGUF conversion.
+BF16 safetensor model and NuExtract chat template, not a GGUF conversion. An
+optional MLX backend runs NuMind's official 4-bit MLX conversion while keeping
+the same subcommands and templates.
 
 The model is about 9.3 GB on disk. On this 24 GB M4 Pro, it runs through Apple's
 MPS backend. The first invocation downloads the model from Hugging Face.
 Images are downscaled to at most 1.5 megapixels by default because the portable
 attention path can otherwise exceed the machine's unified memory.
+
+The optional 4-bit and 8-bit MLX checkpoints are about 2.8 GB and 4.8 GB on
+disk, respectively. Their language-model weights use affine quantization with
+group size 64; multimodal components remain at their checkpoint precision.
 
 After the first download, the runner uses only the cached snapshot and does not
 contact Hugging Face. To check for and download a newer model revision:
@@ -68,6 +74,38 @@ PDFs are rendered to one image per page, matching NuMind's documented approach:
 .venv/bin/python nuextract.py markdown document.png
 .venv/bin/python nuextract.py markdown document.pdf
 ```
+
+Select the official 4-bit MLX model with the same command interface:
+
+```bash
+.venv/bin/python nuextract.py --backend mlx markdown document.png
+```
+
+Select the official 8-bit MLX model for quality and performance comparisons:
+
+```bash
+.venv/bin/python nuextract.py --backend mlx --mlx-bits 8 markdown document.png
+```
+
+Transformers remains the default. `--model` overrides the model for the selected
+backend; otherwise the runner uses `numind/NuExtract3` for Transformers and
+the official 4-bit or 8-bit NuExtract3 MLX checkpoint selected by `--mlx-bits`.
+
+### Local MLX comparison
+
+Warm-cache results on the 24 GB M4 Pro using `markdown screenshot.png`:
+
+| Checkpoint | Generated tokens | First token | Decode | Generation | Total | Peak memory |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| MLX 4-bit | 403 | 1.69 s | 78.84 tok/s | 6.79 s | 8.56 s | 4.48 GB |
+| MLX 8-bit | 389 | 1.90 s | 46.02 tok/s | 10.33 s | 12.51 s | 6.68 GB |
+| Transformers BF16 | 415 | 8.50 s | 15.65 tok/s | 35.0 s | ~50 s | 9.49 GiB driver |
+
+The 4-bit checkpoint decoded about 1.7 times faster than 8-bit. The 8-bit
+checkpoint was still substantially faster than the Transformers BF16 baseline,
+so both the MLX runtime and lower-bit quantization contribute to the speedup.
+On this screenshot, 8-bit also corrected one OCR error made by 4-bit. Both MLX
+checkpoints produced receipt JSON matching the BF16 result field for field.
 
 Output streams as it is generated. Timing, token throughput, processed image
 dimensions, and memory diagnostics are written to stderr. Use `--no-stream` to
