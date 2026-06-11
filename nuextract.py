@@ -39,8 +39,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--backend",
         choices=("transformers", "mlx"),
-        default="transformers",
-        help="Inference backend. Transformers remains the default.",
+        default="mlx",
+        help="Inference backend. MLX is the default.",
     )
     parser.add_argument(
         "--model",

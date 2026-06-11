@@ -1,13 +1,13 @@
 # NuExtract3 locally on Apple Silicon
 
 This project runs [`numind/NuExtract3`](https://huggingface.co/numind/NuExtract3)
-through the direct `transformers` path documented by NuMind. It uses the original
-BF16 safetensor model and NuExtract chat template, not a GGUF conversion. An
-optional MLX backend runs NuMind's official 4-bit MLX conversion while keeping
-the same subcommands and templates.
+with the NuExtract chat template, not a GGUF conversion. The default backend is
+MLX using NuMind's official 4-bit checkpoint. The original BF16 safetensor model
+remains available through the direct `transformers` path documented by NuMind.
 
-The model is about 9.3 GB on disk. On this 24 GB M4 Pro, it runs through Apple's
-MPS backend. The first invocation downloads the model from Hugging Face.
+The Transformers BF16 model is about 9.3 GB on disk and runs through Apple's
+MPS backend on this 24 GB M4 Pro. The first invocation downloads the selected
+model from Hugging Face.
 Images are downscaled to at most 1.5 megapixels by default because the portable
 attention path can otherwise exceed the machine's unified memory.
 
@@ -75,21 +75,27 @@ PDFs are rendered to one image per page, matching NuMind's documented approach:
 .venv/bin/python nuextract.py markdown document.pdf
 ```
 
-Select the official 4-bit MLX model with the same command interface:
+MLX 4-bit is the default:
 
 ```bash
-.venv/bin/python nuextract.py --backend mlx markdown document.png
+.venv/bin/python nuextract.py markdown document.png
 ```
 
 Select the official 8-bit MLX model for quality and performance comparisons:
 
 ```bash
-.venv/bin/python nuextract.py --backend mlx --mlx-bits 8 markdown document.png
+.venv/bin/python nuextract.py --mlx-bits 8 markdown document.png
 ```
 
-Transformers remains the default. `--model` overrides the model for the selected
-backend; otherwise the runner uses `numind/NuExtract3` for Transformers and
-the official 4-bit or 8-bit NuExtract3 MLX checkpoint selected by `--mlx-bits`.
+Select the original Transformers BF16 model explicitly:
+
+```bash
+.venv/bin/python nuextract.py --backend transformers markdown document.png
+```
+
+`--model` overrides the model for the selected backend; otherwise the runner
+uses the official 4-bit or 8-bit NuExtract3 MLX checkpoint selected by
+`--mlx-bits`, or `numind/NuExtract3` for Transformers.
 
 ### Local MLX comparison
 
