@@ -1,0 +1,32 @@
+{
+    "invoice_number": "INV-2026-0417",
+    "invoice_date": "2026-06-10",
+    "total": 39.74,
+    "currency": "USD",
+    "line_items": [
+        {
+            "description": "Notebook Set",
+            "quantity": 2,
+            "unit_price": 6.5,
+            "total": 13.0
+        },
+        {
+            "description": "Blue Gel Pens",
+            "quantity": 3,
+            "unit_price": 2.25,
+            "total": 6.75
+        },
+        {
+            "description": "Desk Organizer",
+            "quantity": 1,
+            "unit_price": 12.99,
+            "total": 12.99
+        },
+        {
+            "description": "Sticky Notes Pack",
+            "quantity": 4,
+            "unit_price": 1.75,
+            "total": 7.0
+        }
+    ]
+}

@@ -1,0 +1,15 @@
+{
+  "invoice_number": "verbatim-string",
+  "invoice_date": "date",
+  "total": "number",
+  "currency": "currency",
+  "line_items": [
+    {
+      "description": "verbatim-string",
+      "quantity": "number",
+      "unit_price": "number",
+      "total": "number"
+    }
+  ]
+}
+

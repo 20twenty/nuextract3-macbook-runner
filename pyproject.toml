@@ -1,0 +1,13 @@
+[project]
+name = "nuextract3-local"
+version = "0.1.0"
+description = "Local Apple Silicon runner for numind/NuExtract3"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "accelerate>=1.8",
+    "pillow>=11.0",
+    "pymupdf>=1.26",
+    "torch>=2.7",
+    "torchvision>=0.22",
+    "transformers>=5.5.4",
+]
